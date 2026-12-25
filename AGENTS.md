@@ -55,6 +55,8 @@ src/
 ├── envelope.rs          # ADSR envelope with curve shaping
 ├── metronome.rs         # Optional transport-locked monitor click (post-limiter by default)
 ├── dsl.rs               # Line-based DSL for declarative instrument setup
+├── midi_render.rs       # Offline MIDI file -> stereo WAV through the synths (feature `midi-render`)
+├── bin/gooey.rs         # `gooey` CLI: render / tracks / voices (feature `cli`)
 ├── ffi.rs               # C FFI bindings for iOS/Swift integration
 └── visualization.rs     # Waveform display (feature-gated)
 ```

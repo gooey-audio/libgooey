@@ -26,6 +26,30 @@ cargo run --example hihat
 cargo run --example sampler_rack --features native,crossterm
 ```
 
+## Command-line rendering
+
+The `gooey` binary (feature `cli`) renders a Standard MIDI File through the engine's synths to a
+stereo WAV, offline and with no audio device:
+
+```bash
+cargo build --release --no-default-features --features cli
+
+gooey tracks song.mid                      # tracks, channels and the instrument each would get
+gooey voices                               # instruments and presets
+gooey render song.mid song.wav --loops 2   # render, playing the file twice
+gooey render song.mid song.wav \
+    --voice chords=poly:pad --voice ch2=bass:sub --voice melody=mono:strings \
+    --default-voice poly:keys --gain bass=0.7 --reverb 0.2 --bit-depth 24
+```
+
+`--voice TRACK=VOICE` picks the instrument for a track, where TRACK is a track-name substring or
+`ch<N>` for a MIDI channel, and VOICE is `poly`, `mono` or `bass` with an optional `:preset`, or
+`mute`. Without a rule, a track's name decides: "bass" plays the bass synth, "melody"/"lead" the
+mono synth, "pad"/"string" a poly pad, and anything else poly keys. The bass synth strikes and
+decays, so it ignores note length, and it folds notes outside 30-200 Hz by octaves. Percussion
+(MIDI channel 10) is not rendered yet. The same renderer is available to Rust callers as
+`gooey::midi_render` (feature `midi-render`).
+
 ### iOS
 
 Build for iOS devices and simulator:

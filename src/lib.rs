@@ -24,6 +24,9 @@ pub mod utils;
 
 pub mod bounce;
 
+#[cfg(feature = "midi-render")]
+pub mod midi_render;
+
 pub use frame::StereoFrame;
 
 // Visualization module (optional)
