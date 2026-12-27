@@ -5,6 +5,7 @@
 //! on the control thread and swapped in whole; render never allocates or frees.
 
 use super::{PolySynth, PolySynthConfig};
+use crate::engine::Instrument;
 use crate::frame::StereoFrame;
 
 /// Loop resolution, matching the chord loop's musical ticks.
