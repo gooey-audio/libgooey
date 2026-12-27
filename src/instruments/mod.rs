@@ -11,6 +11,7 @@ pub(crate) mod multisample_control;
 pub mod multisample_pack;
 #[cfg(feature = "bounce")]
 pub mod multisample_prep;
+pub mod note_synth;
 pub mod percussion_engine;
 pub mod poly_synth;
 pub(crate) mod poly_synth_control;
@@ -35,6 +36,7 @@ pub use self::multisample::*;
 pub use self::multisample_pack::*;
 #[cfg(feature = "bounce")]
 pub use self::multisample_prep::*;
+pub use self::note_synth::*;
 pub use self::percussion_engine::*;
 pub use self::poly_synth::*;
 pub use self::reso_kick::*;

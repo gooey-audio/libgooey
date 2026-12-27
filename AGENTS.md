@@ -19,6 +19,7 @@ src/
 │   ├── snare.rs         # Noise + pitched oscillators + resonators
 │   ├── hihat2.rs        # Metallic oscillators + click (closed/open modes)
 │   ├── tom2.rs          # Pitched percussion with frequency/decay control
+│   ├── note_synth.rs    # Registerable poly synth with its own transport-locked note loop
 │   └── fm_snap.rs       # FM phase modulator utility
 │
 ├── gen/                 # Signal generators

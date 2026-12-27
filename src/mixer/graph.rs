@@ -47,8 +47,21 @@ pub const PIANO_SOURCE_COUNT: usize = 2;
 /// Dedicated chord-aware melody synth. Appended after every existing source so
 /// the published sampler and piano IDs remain stable.
 pub const SOURCE_MELODY: u32 = SOURCE_PIANO_BASE + PIANO_SOURCE_COUNT as u32;
-pub(crate) const SOURCE_CAPACITY: usize =
-    SOURCE_COUNT + SAMPLER_SOURCE_COUNT + PIANO_SOURCE_COUNT + 1;
+/// First dynamically registered note-loop synth. Appended after the melody.
+pub const SOURCE_NOTE_SYNTH_BASE: u32 = SOURCE_MELODY + 1;
+/// Maximum note-loop synths registered by the FFI engine.
+pub const NOTE_SYNTH_SOURCE_COUNT: usize = 4;
+/// First individually routed loop-mixer channel. Channels stay in
+/// [`SOURCE_LOOPMIXER`] until the host registers them here.
+pub const SOURCE_LOOP_CHANNEL_BASE: u32 = SOURCE_NOTE_SYNTH_BASE + NOTE_SYNTH_SOURCE_COUNT as u32;
+/// Number of loop channels that can be routed individually.
+pub const LOOP_CHANNEL_SOURCE_COUNT: usize = 4;
+pub(crate) const SOURCE_CAPACITY: usize = SOURCE_COUNT
+    + SAMPLER_SOURCE_COUNT
+    + PIANO_SOURCE_COUNT
+    + 1
+    + NOTE_SYNTH_SOURCE_COUNT
+    + LOOP_CHANNEL_SOURCE_COUNT;
 
 /// Maximum track gain (allows up to +6 dB of makeup on a submix).
 const MAX_TRACK_GAIN: f32 = 2.0;

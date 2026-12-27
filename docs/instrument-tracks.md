@@ -1,0 +1,33 @@
+# Instrument tracks: several melodic parts and loops on separate buses
+
+A host such as Tide lets a player add several synths and sample loops, each with its own mixer strip, effect rack and recorded lane. These calls add that without changing any existing behavior.
+
+## Setup
+
+Do this once, before rendering and before `gooey_engine_live_control_new`:
+
+1. Add tracks with `gooey_engine_mixer_add_track`.
+2. `gooey_engine_note_synth_register` returns a synth id, up to `NOTE_SYNTH_MAX` (4). Route `SOURCE_NOTE_SYNTH_BASE + id` with `gooey_engine_mixer_route_source`.
+3. `gooey_engine_mixer_route_loop_channel(engine, channel, track)` gives one loop channel (clip column) its own source. Channels that are not routed this way stay in `SOURCE_LOOPMIXER`.
+4. Attach a tape across up to eight tracks with `gooey_engine_track_tape_new_with_tracks`.
+
+Unused parts cost little: a silent note synth skips its DSP.
+
+## Playing
+
+All of these use the serialized live-control endpoint and return a command generation, or zero when rejected.
+
+| Call | Effect |
+|---|---|
+| `gooey_live_control_synth_replace_loop` | Swap the whole loop at the next buffer. 96 ticks per quarter note, up to 512 notes, overlaps allowed. Sounding notes finish at their own end. |
+| `gooey_live_control_synth_note_on` / `_note_off` / `_release_all` | Live playing, with or without the transport |
+| `gooey_live_control_synth_set_sound` | Factory `POLY_PRESET_*` plus overrides, applied as one change |
+| `gooey_live_control_synth_set_param` | One normalized `POLY_PARAM_*` |
+
+The loop phase is the shared transport beat modulo the loop length, so loops of different lengths stay aligned to beat zero. Swing does not affect note loops.
+
+`gooey_live_control_set_source_trim` works on these sources and sits before the tape, so a host can use it for mutes that belong to the recorded performance. Track mute and gain sit after the tape.
+
+## Validation
+
+`cargo test --no-default-features --features ios --test instrument_tracks`
