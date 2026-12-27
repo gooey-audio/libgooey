@@ -49,7 +49,8 @@ unsafe fn rig() -> Rig {
     }
     for id in 0..2 {
         assert_eq!(gooey_engine_note_synth_register(engine), id);
-        let source = SOURCE_NOTE_SYNTH_BASE + id as u32;
+        let source = gooey_engine_note_synth_get_source_id(engine, id as u32);
+        assert_eq!(source, SOURCE_NOTE_SYNTH_BASE + id as u32);
         assert!(gooey_engine_mixer_route_source(
             engine,
             source,
@@ -61,6 +62,11 @@ unsafe fn rig() -> Rig {
             6 + id as u32
         ));
     }
+    assert_eq!(
+        gooey_engine_loop_channel_get_source_id(engine, 1),
+        SOURCE_LOOP_CHANNEL_BASE + 1
+    );
+    assert_eq!(gooey_engine_loop_channel_get_source_id(engine, 2), u32::MAX);
     let tracks: Vec<u32> = (0..8).collect();
     let tape = gooey_engine_track_tape_new_with_tracks(engine, tracks.as_ptr(), 8);
     assert!(!tape.is_null());

@@ -15534,6 +15534,39 @@ pub unsafe extern "C" fn gooey_engine_mixer_route_loop_channel(
     engine.graph.register_source(source) && engine.graph.route(source, track as usize)
 }
 
+/// Mixer source of a registered note synth, or `u32::MAX`.
+/// # Safety
+/// `engine` must be null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_note_synth_get_source_id(
+    engine: *const GooeyEngine,
+    synth: u32,
+) -> u32 {
+    engine
+        .as_ref()
+        .and_then(|engine| engine.note_synths.get(synth as usize))
+        .and_then(Option::as_ref)
+        .map_or(u32::MAX, |_| SOURCE_NOTE_SYNTH_BASE + synth)
+}
+
+/// Mixer source of an individually routed loop channel, or `u32::MAX` while the
+/// channel still belongs to `SOURCE_LOOPMIXER`.
+/// # Safety
+/// `engine` must be null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_loop_channel_get_source_id(
+    engine: *const GooeyEngine,
+    channel: u32,
+) -> u32 {
+    let source = SOURCE_LOOP_CHANNEL_BASE.saturating_add(channel);
+    engine
+        .as_ref()
+        .filter(|engine| {
+            channel < LOOP_CHANNEL_COUNT && engine.graph.source_is_active_for_control(source)
+        })
+        .map_or(u32::MAX, |_| source)
+}
+
 fn valid_note_synth(control: &GooeyLiveControl, synth: u32) -> bool {
     synth < NOTE_SYNTH_MAX && control.active_sources[(SOURCE_NOTE_SYNTH_BASE + synth) as usize]
 }
