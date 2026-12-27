@@ -1750,7 +1750,8 @@ impl GooeyEngine {
                         23 => gooey_engine_set_swing(e, x),
                         24 => {
                             self.pending_arm_host_time = None;
-                            let beat = f64::from(x.max(0.));
+                            // Step sequencers can only start on a sixteenth.
+                            let beat = (f64::from(x.max(0.)) * 4.).round() / 4.;
                             for seq in self.sequencers_iter_mut() {
                                 seq.reset();
                                 if beat > 0. {

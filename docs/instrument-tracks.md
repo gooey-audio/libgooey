@@ -24,6 +24,10 @@ All of these use the serialized live-control endpoint and return a command gener
 | `gooey_live_control_synth_set_sound` | Factory `POLY_PRESET_*` plus overrides, applied as one change |
 | `gooey_live_control_synth_set_param` | One normalized `POLY_PARAM_*` |
 
+Live and loop notes are owned separately: ending one never cuts the other, even at the same pitch. A live note lasts at least 15 ms, so a tap inside one buffer is heard. When all six voices are busy, a fading one is reused before a held one.
+
+Unloading a sounding clip takes effect on the next bar. If the transport stops first, the unload completes at the next start.
+
 The loop phase is the shared transport beat modulo the loop length, so loops of different lengths stay aligned to beat zero. Swing does not affect note loops.
 
 `gooey_live_control_set_source_trim` works on these sources and sits before the tape, so a host can use it for mutes that belong to the recorded performance. Track mute and gain sit after the tape.

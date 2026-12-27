@@ -5,7 +5,6 @@
 //! on the control thread and swapped in whole; render never allocates or frees.
 
 use super::{PolySynth, PolySynthConfig};
-use crate::engine::Instrument;
 use crate::frame::StereoFrame;
 
 /// Loop resolution, matching the chord loop's musical ticks.
@@ -14,6 +13,9 @@ pub const NOTE_LOOP_TICKS_PER_BEAT: u32 = 96;
 pub const NOTE_LOOP_MAX_EVENTS: usize = 512;
 /// Loop notes that can be held at once. Matches the synth's voice count.
 const HELD_CAPACITY: usize = 6;
+/// Shortest live note. A tap that starts and ends inside one audio buffer would
+/// otherwise release before its attack and make no sound.
+const MIN_LIVE_SECONDS: f64 = 0.015;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteLoopEvent {
@@ -61,22 +63,37 @@ impl NoteLoop {
 struct HeldNote {
     note: u8,
     end_tick: u64,
+    strike: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LiveNote {
+    note: u8,
+    strike: u64,
+    start: f64,
+    lifted: bool,
 }
 
 pub struct NoteSynth {
     synth: PolySynth,
     pattern: Box<NoteLoop>,
+    /// Notes the loop is holding. Live notes are kept apart, so one never ends
+    /// the other when both play the same pitch.
     held: [Option<HeldNote>; HELD_CAPACITY],
+    live: [Option<LiveNote>; HELD_CAPACITY],
     last_tick: Option<u64>,
     generation: u64,
 }
 
 impl NoteSynth {
     pub fn new(sample_rate: f32) -> Self {
+        let mut synth = PolySynth::with_config(sample_rate, PolySynthConfig::pluck());
+        synth.set_steals_released_first(true);
         Self {
-            synth: PolySynth::with_config(sample_rate, PolySynthConfig::pluck()),
+            synth,
             pattern: Box::default(),
             held: [None; HELD_CAPACITY],
+            live: [None; HELD_CAPACITY],
             last_tick: None,
             generation: 0,
         }
@@ -97,22 +114,57 @@ impl NoteSynth {
         self.synth.set_param(param, value)
     }
 
-    pub fn note_on(&mut self, note: u8, velocity: f32, time: f64) {
+    fn strike(&mut self, note: u8, velocity: f32, time: f64) -> u64 {
         // Settle parameter edits made while silent; there is nothing to click.
         if !self.synth.is_active() {
             self.synth.snap_params();
         }
-        self.synth.set_midi_note(note);
-        self.synth.trigger_with_velocity(time, velocity);
+        self.synth.strike(note, velocity, time)
     }
 
+    /// Start a live note, with or without the transport.
+    pub fn note_on(&mut self, note: u8, velocity: f32, time: f64) {
+        let slot = self
+            .live
+            .iter()
+            .position(|live| live.is_some_and(|live| live.note == note))
+            .or_else(|| self.live.iter().position(Option::is_none))
+            .unwrap_or(0);
+        if let Some(previous) = self.live[slot].take() {
+            self.synth.release_strike(previous.strike);
+        }
+        let strike = self.strike(note, velocity, time);
+        self.live[slot] = Some(LiveNote {
+            note,
+            strike,
+            start: time,
+            lifted: false,
+        });
+    }
+
+    /// End a live note. It takes effect once the note has had time to sound.
     pub fn note_off(&mut self, note: u8) {
-        self.synth.release_note(note);
+        for live in self.live.iter_mut().flatten() {
+            if live.note == note {
+                live.lifted = true;
+            }
+        }
     }
 
     pub fn release_all(&mut self) {
         self.held = [None; HELD_CAPACITY];
+        self.live = [None; HELD_CAPACITY];
         self.synth.release_all();
+    }
+
+    fn release_lifted(&mut self, time: f64) {
+        for slot in &mut self.live {
+            if slot.is_some_and(|live| live.lifted && time - live.start >= MIN_LIVE_SECONDS) {
+                if let Some(live) = slot.take() {
+                    self.synth.release_strike(live.strike);
+                }
+            }
+        }
     }
 
     /// Advance one sample. `beat` is the shared pre-tick transport position.
@@ -142,6 +194,7 @@ impl NoteSynth {
                 self.play_tick(tick, time);
             }
         }
+        self.release_lifted(time);
         if self.synth.is_active() {
             self.synth.tick_frame(time)
         } else {
@@ -152,7 +205,7 @@ impl NoteSynth {
     fn release_held(&mut self) {
         for slot in &mut self.held {
             if let Some(held) = slot.take() {
-                self.synth.release_note(held.note);
+                self.synth.release_strike(held.strike);
             }
         }
     }
@@ -161,7 +214,7 @@ impl NoteSynth {
         for slot in &mut self.held {
             if slot.is_some_and(|held| tick >= held.end_tick) {
                 if let Some(held) = slot.take() {
-                    self.synth.release_note(held.note);
+                    self.synth.release_strike(held.strike);
                 }
             }
         }
@@ -183,12 +236,7 @@ impl NoteSynth {
     }
 
     fn start_held(&mut self, event: NoteLoopEvent, tick: u64, time: f64) {
-        let next = HeldNote {
-            note: event.note,
-            end_tick: tick + u64::from(event.duration_ticks),
-        };
-        // Restriking a held pitch replaces it; otherwise its earlier end would
-        // release the new strike.
+        // Restriking a held pitch replaces it.
         let slot = self
             .held
             .iter()
@@ -200,10 +248,15 @@ impl NoteSynth {
                     .min_by_key(|&index| self.held[index].map_or(0, |held| held.end_tick))
                     .unwrap_or(0)
             });
-        if let Some(previous) = self.held[slot].replace(next) {
-            self.synth.release_note(previous.note);
+        if let Some(previous) = self.held[slot].take() {
+            self.synth.release_strike(previous.strike);
         }
-        self.note_on(event.note, event.velocity, time);
+        let strike = self.strike(event.note, event.velocity, time);
+        self.held[slot] = Some(HeldNote {
+            note: event.note,
+            end_tick: tick + u64::from(event.duration_ticks),
+            strike,
+        });
     }
 }
 
@@ -283,6 +336,67 @@ mod tests {
         run(&mut synth, 0.0, 0.001, 2);
         assert_eq!(synth.held[0].unwrap().end_tick, before);
         assert_eq!(synth.held.iter().flatten().count(), 1);
+    }
+
+    /// Level of the last tenth of a beat after running for `beats`.
+    fn tail(synth: &mut NoteSynth, from: f64, beats: f64) -> f32 {
+        run(synth, from, beats - 0.1, 1);
+        run(synth, from + beats - 0.1, 0.1, 1)
+    }
+
+    #[test]
+    fn loop_and_live_notes_of_one_pitch_do_not_end_each_other() {
+        let sustained = || {
+            let mut synth = NoteSynth::new(RATE as f32);
+            let mut config = PolySynthConfig::default();
+            config.set_param(crate::instruments::POLY_PARAM_AMP_RELEASE, 0.2);
+            synth.set_config(config);
+            synth
+        };
+        // The loop's short C4 ends while a live C4 is held.
+        let mut synth = sustained();
+        synth.swap_loop(Box::new(
+            NoteLoop::new(vec![event(0, 24, 60)], 768).unwrap(),
+        ));
+        synth.note_on(60, 0.9, 0.0);
+        assert!(tail(&mut synth, 0.0, 3.0) > 0.01);
+        // A live C4 is lifted while the loop's long C4 sounds.
+        let mut synth = sustained();
+        synth.swap_loop(Box::new(
+            NoteLoop::new(vec![event(0, 700, 60)], 768).unwrap(),
+        ));
+        synth.note_on(60, 0.9, 0.0);
+        run(&mut synth, 0.0, 0.5, 1);
+        synth.note_off(60);
+        assert!(tail(&mut synth, 0.5, 3.0) > 0.01);
+    }
+
+    #[test]
+    fn a_tap_inside_one_buffer_is_heard_then_ends() {
+        let mut synth = NoteSynth::new(RATE as f32);
+        synth.note_on(60, 0.9, 0.0);
+        synth.note_off(60);
+        let mut peak = 0.0_f32;
+        for sample in 0..RATE as usize * 4 {
+            let frame = synth.tick_frame(sample as f64 / RATE, false, 0.0, 0);
+            peak = peak.max(frame.l.abs());
+        }
+        assert!(peak > 0.01);
+        assert!(!synth.synth.is_active());
+        assert!(synth.live.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn fading_notes_are_taken_over_before_held_ones() {
+        let mut synth = NoteSynth::new(RATE as f32);
+        synth.set_config(PolySynthConfig::pad());
+        // A bar-long low note under short notes whose tails overlap.
+        let mut events = vec![event(0, 380, 36)];
+        events.extend((1..8).map(|i| event(i * 48, 40, 60 + i as u8)));
+        synth.swap_loop(Box::new(NoteLoop::new(events, 384).unwrap()));
+        run(&mut synth, 0.0, 3.9, 1);
+        let low = synth.held.iter().flatten().find(|held| held.note == 36);
+        assert!(synth.synth.is_holding(low.unwrap().strike));
     }
 
     #[test]

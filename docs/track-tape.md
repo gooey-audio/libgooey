@@ -32,7 +32,7 @@ The worker writes a single interleaved stream to preserve lane alignment. It mus
 | 17/18/19/20 | LFO enable/timing/amount/offset | a LFO; b timing or x value |
 | 21 | Replace one LFO route | a LFO, b channel, c parameter, x depth |
 | 22/23 | BPM/swing | x value |
-| 24/25 | Start transport from a beat; stop transport | x start beat, 0 for the beginning |
+| 24/25 | Start transport from a beat; stop transport | x start beat, rounded to a sixteenth; 0 for the beginning |
 | 26 | Sequencer trigger enable | x boolean |
 | 27 | Bass note step | a instrument, b step, c MIDI note or 128 for rest |
 | 29 | Monitor metronome | x boolean |

@@ -738,7 +738,20 @@ impl ClipGrid {
 
     pub fn transport_stop(&mut self, channels: &mut [LoopChannel]) {
         self.transport_running = false;
-        self.cancel_all();
+        // Launches and stops belong to the pass that was interrupted, but an
+        // unload is a promise that the clip is gone: finish it at the next
+        // start, before that start is heard.
+        for state in &mut self.columns {
+            state.pending_retrim = None;
+            state.pending = state
+                .pending
+                .take()
+                .filter(|action| matches!(action.kind, PendingKind::StopAndUnload { .. }))
+                .map(|action| ScheduledAction {
+                    beat: 0.0,
+                    ..action
+                });
+        }
         for (column, state) in self.columns.iter().enumerate() {
             if state.active_row.is_some() {
                 if let Some(channel) = channels.get_mut(column) {
