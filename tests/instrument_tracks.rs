@@ -227,3 +227,33 @@ fn swapping_loops_never_allocates_or_frees_in_render() {
         free(rig);
     }
 }
+
+#[test]
+fn starting_one_bar_early_gives_a_count_in_that_ends_on_a_loop_boundary() {
+    unsafe {
+        let rig = rig();
+        // Two-bar loops whose only sound is their first beat.
+        let first = [note(0, 60)];
+        gooey_live_control_synth_replace_loop(rig.control, 0, first.as_ptr(), 1, 768);
+        gooey_live_control_edit(rig.control, 6, 0, 0, 0, 1.0, 1.0);
+        gooey_live_control_edit(rig.control, 24, 0, 0, 0, 28.0, 0.0);
+        gooey_track_tape_command(rig.tape, 1, 32.0, 0);
+        let bar = 96_000;
+        render(rig.engine, bar - 512);
+        assert_eq!(gooey_track_tape_get_frames(rig.tape), 0);
+        assert!((gooey_engine_transport_get_beat_position(rig.engine) - 31.98).abs() < 0.03);
+        render(rig.engine, 512 + 4_800);
+        assert!(gooey_track_tape_get_frames(rig.tape).abs_diff(4_800) <= 2);
+        let mut pcm = vec![0.0; 4_096 * 16];
+        gooey_track_tape_drain(rig.tape, pcm.as_mut_ptr(), 4_096);
+        // Both the drum and the synth strike right at the start of the take.
+        for channel in [0, 8] {
+            let peak = pcm
+                .chunks_exact(16)
+                .take(2_400)
+                .fold(0.0_f32, |p, f| p.max(f[channel].abs()));
+            assert!(peak > 0.001, "channel {channel}");
+        }
+        free(rig);
+    }
+}

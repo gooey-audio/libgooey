@@ -1750,14 +1750,21 @@ impl GooeyEngine {
                         23 => gooey_engine_set_swing(e, x),
                         24 => {
                             self.pending_arm_host_time = None;
+                            let beat = f64::from(x.max(0.));
                             for seq in self.sequencers_iter_mut() {
                                 seq.reset();
+                                if beat > 0. {
+                                    seq.set_beat_position(beat);
+                                }
                                 seq.start();
                             }
                             for rack in self.samplers.iter_mut().flatten() {
                                 rack.transport_reset();
                             }
                             self.mixer.transport_reset();
+                            if beat > 0. {
+                                self.mixer.transport_seek(beat);
+                            }
                             self.mixer.transport_start();
                         }
                         25 => {
