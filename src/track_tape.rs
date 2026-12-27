@@ -1,4 +1,4 @@
-//! One to four synchronized pre-strip stereo lanes. Render owns state; workers own PCM I/O.
+//! One to eight synchronized pre-strip stereo lanes. Render owns state; workers own PCM I/O.
 use crate::frame::StereoFrame;
 use crate::live_control::SpscRing;
 use std::cell::UnsafeCell;
@@ -7,8 +7,10 @@ use std::sync::{
     Arc,
 };
 const CAPACITY: usize = 131072;
+/// Most stereo buses one tape can hold.
+pub(crate) const MAX_LANES: usize = 8;
 #[derive(Clone, Copy, Default)]
-pub(crate) struct TapeFrame(pub [f32; 8]);
+pub(crate) struct TapeFrame(pub [f32; MAX_LANES * 2]);
 struct FrameRing {
     samples: Box<[UnsafeCell<TapeFrame>]>,
     head: AtomicU64,
@@ -119,14 +121,14 @@ impl Shared {
 }
 pub(crate) struct Renderer {
     pub shared: Arc<Shared>,
-    pub tracks: [usize; 4],
+    pub tracks: [usize; MAX_LANES],
     mode: u32,
     start: f64,
     cursor: u64,
     total: u64,
 }
 impl Renderer {
-    pub fn new(shared: Arc<Shared>, tracks: [usize; 4]) -> Self {
+    pub fn new(shared: Arc<Shared>, tracks: [usize; MAX_LANES]) -> Self {
         Self {
             shared,
             tracks,
@@ -179,16 +181,22 @@ impl Renderer {
         &mut self,
         beat: f64,
         running: bool,
-        dry: [StereoFrame; 4],
-    ) -> Option<[StereoFrame; 4]> {
+        dry: [StereoFrame; MAX_LANES],
+    ) -> Option<[StereoFrame; MAX_LANES]> {
         if self.mode == 1 && running && beat + 1e-9 >= self.start {
             self.mode = 2;
             self.shared.state.store(2, Ordering::Release);
         }
         if self.mode == 2 {
-            if !self.shared.capture.push(TapeFrame([
-                dry[0].l, dry[0].r, dry[1].l, dry[1].r, dry[2].l, dry[2].r, dry[3].l, dry[3].r,
-            ])) {
+            let pcm = std::array::from_fn(|channel| {
+                let frame = dry[channel / 2];
+                if channel % 2 == 0 {
+                    frame.l
+                } else {
+                    frame.r
+                }
+            });
+            if !self.shared.capture.push(TapeFrame(pcm)) {
                 self.mode = 6;
                 self.shared.state.store(6, Ordering::Release);
             } else {
@@ -213,7 +221,7 @@ impl Renderer {
             }
         }
         if self.mode >= 4 {
-            Some([StereoFrame::default(); 4])
+            Some([StereoFrame::default(); MAX_LANES])
         } else {
             None
         }
@@ -226,7 +234,7 @@ mod tests {
     #[test]
     fn synchronized_next_bar_dry_capture() {
         let s = Shared::new(6);
-        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0]);
+        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0, 0, 0, 0, 0]);
         let g = s.command(Command::Arm(4.0));
         r.begin_buffer(0.0);
         assert_eq!(s.applied.load(Ordering::Acquire), g);
@@ -234,6 +242,10 @@ mod tests {
             StereoFrame { l: 1., r: 2. },
             StereoFrame { l: 3., r: 4. },
             StereoFrame { l: 5., r: 6. },
+            StereoFrame::default(),
+            StereoFrame::default(),
+            StereoFrame::default(),
+            StereoFrame::default(),
             StereoFrame::default(),
         ];
         r.frame(3.99, true, dry);
@@ -248,11 +260,11 @@ mod tests {
     #[test]
     fn replay_once_and_silence_without_feedback() {
         let s = Shared::new(6);
-        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0]);
+        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0, 0, 0, 0, 0]);
         s.feed(&[1., 2., 3., 4., 5., 6.]);
         s.command(Command::Play(1));
         r.begin_buffer(0.0);
-        let dry = [StereoFrame::mono(99.); 4];
+        let dry = [StereoFrame::mono(99.); MAX_LANES];
         assert_eq!(r.frame(0., false, dry).unwrap()[0].l, 1.);
         assert_eq!(r.frame(0., false, dry).unwrap()[0].l, 0.);
         let mut pcm = [0.; 6];
@@ -262,15 +274,15 @@ mod tests {
     #[test]
     fn underrun_and_capture_overflow_are_explicit() {
         let s = Shared::new(6);
-        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0]);
+        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0, 0, 0, 0, 0]);
         s.command(Command::Play(1));
         r.begin_buffer(0.0);
-        r.frame(0., true, [StereoFrame::default(); 4]);
+        r.frame(0., true, [StereoFrame::default(); MAX_LANES]);
         assert_eq!(s.state.load(Ordering::Acquire), 7);
         s.command(Command::Arm(0.));
         r.begin_buffer(0.0);
         for _ in 0..=CAPACITY {
-            r.frame(0., true, [StereoFrame::default(); 4]);
+            r.frame(0., true, [StereoFrame::default(); MAX_LANES]);
         }
         assert_eq!(s.state.load(Ordering::Acquire), 6);
         assert_eq!(s.frames.load(Ordering::Acquire), CAPACITY as u64);
@@ -278,10 +290,10 @@ mod tests {
     #[test]
     fn stopped_transport_never_starts_capture() {
         let s = Shared::new(6);
-        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0]);
+        let mut r = Renderer::new(s.clone(), [0, 1, 2, 0, 0, 0, 0, 0]);
         s.command(Command::Arm(0.));
         r.begin_buffer(0.0);
-        r.frame(0., false, [StereoFrame::default(); 4]);
+        r.frame(0., false, [StereoFrame::default(); MAX_LANES]);
         assert_eq!(s.frames.load(Ordering::Acquire), 0);
     }
 }

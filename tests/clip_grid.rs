@@ -697,3 +697,25 @@ fn host_time_arm_starts_transport_and_due_clip_on_same_sample() {
         gooey_engine_free(engine);
     }
 }
+
+#[test]
+fn an_unload_cut_short_by_stop_finishes_before_the_next_start_is_heard() {
+    unsafe {
+        let engine = gooey_engine_new(SR);
+        gooey_engine_set_bpm(engine, 60.0);
+        let _a = load(engine, 0, 0, 0.5, 4000, 60.0);
+        gooey_engine_clip_launch_at_beat(engine, 0, 0, 0.0);
+        gooey_engine_sequencer_start(engine);
+        let heard = render(engine, 300);
+        assert!(heard.iter().any(|x| x.abs() > 0.01));
+        assert!(gooey_engine_clip_unload(engine, 0, 0));
+        let _ = render(engine, 10);
+        gooey_engine_sequencer_stop(engine);
+        let _ = render(engine, 4800);
+        gooey_engine_sequencer_start(engine);
+        let after = render(engine, 4000);
+        assert!(after.iter().all(|x| x.abs() < 1e-4));
+        assert_eq!(gooey_engine_clip_get_active_row(engine, 0), -1);
+        gooey_engine_free(engine);
+    }
+}

@@ -40,6 +40,27 @@ pub(crate) enum LiveCommand {
         x: f32,
         y: f32,
     },
+    SynthLoop {
+        generation: u64,
+        synth: usize,
+        pattern: Box<crate::instruments::note_synth::NoteLoop>,
+    },
+    SynthNote {
+        generation: u64,
+        synth: usize,
+        gesture: SynthGesture,
+    },
+    SynthConfig {
+        generation: u64,
+        synth: usize,
+        config: crate::instruments::PolySynthConfig,
+    },
+    SynthParam {
+        generation: u64,
+        synth: usize,
+        param: u32,
+        value: f32,
+    },
     ReplaceVoice {
         generation: u64,
         channel: usize,
@@ -73,12 +94,23 @@ pub(crate) enum LiveCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SynthGesture {
+    On { note: u8, velocity: f32 },
+    Off { note: u8 },
+    ReleaseAll,
+}
+
 impl LiveCommand {
     pub(crate) fn generation(&self) -> u64 {
         match self {
             Self::MasterOrder { generation, .. }
             | Self::Edit { generation, .. }
             | Self::ReplaceVoice { generation, .. }
+            | Self::SynthLoop { generation, .. }
+            | Self::SynthNote { generation, .. }
+            | Self::SynthConfig { generation, .. }
+            | Self::SynthParam { generation, .. }
             | Self::SetTrackGain { generation, .. }
             | Self::SetSourceTrim { generation, .. }
             | Self::ReplaceDrumPattern { generation, .. }
@@ -244,6 +276,9 @@ pub(crate) struct LiveControlShared {
         Box<(crate::ffi::ChannelInstrument, crate::ffi::ChannelBlender)>,
         LIVE_QUEUE_CAPACITY,
     >,
+    retired_note_loops:
+        SpscRing<Box<crate::instruments::note_synth::NoteLoop>, LIVE_QUEUE_CAPACITY>,
+    note_loop_credits: AtomicUsize,
     voice_credits: AtomicUsize,
     next_generation: AtomicU64,
     last_applied_generation: AtomicU64,
@@ -258,6 +293,8 @@ impl LiveControlShared {
             commands: SpscRing::new(),
             retired: SpscRing::new(),
             retired_voices: SpscRing::new(),
+            retired_note_loops: SpscRing::new(),
+            note_loop_credits: AtomicUsize::new(LIVE_QUEUE_CAPACITY),
             voice_credits: AtomicUsize::new(LIVE_QUEUE_CAPACITY),
             next_generation: AtomicU64::new(1),
             last_applied_generation: AtomicU64::new(0),
@@ -354,7 +391,24 @@ impl LiveControlShared {
     ) {
         assert!(self.retired_voices.push(voice).is_ok());
     }
+    /// Reserve return-queue room before queueing a note loop, so render can
+    /// always hand the replaced loop back instead of freeing it.
+    pub(crate) fn reserve_note_loop(&self) -> bool {
+        self.note_loop_credits
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    }
+    pub(crate) fn release_note_loop_credit(&self) {
+        self.note_loop_credits.fetch_add(1, Ordering::Release);
+    }
+    pub(crate) fn retire_note_loop(&self, pattern: Box<crate::instruments::note_synth::NoteLoop>) {
+        assert!(self.retired_note_loops.push(pattern).is_ok());
+    }
     pub(crate) fn reap_retired(&self) {
+        while let Some(pattern) = self.retired_note_loops.pop() {
+            drop(pattern);
+            self.release_note_loop_credit();
+        }
         while let Some(voice) = self.retired_voices.pop() {
             drop(voice);
             self.release_voice_credit();

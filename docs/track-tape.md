@@ -1,8 +1,8 @@
 # Track tape: mobile continuous performance capture
 
-Tide needs synchronized continuous audio takes, with an editable mixer on replay. This additive C ABI captures one to four existing mixer tracks from their pre-strip accumulators; it does not depend on the desktop Studio prototype or its session format.
+Tide needs synchronized continuous audio takes, with an editable mixer on replay. This additive C ABI captures one to eight existing mixer tracks from their pre-strip accumulators; it does not depend on the desktop Studio prototype or its session format.
 
-Attach `gooey_engine_track_tape_new` once while rendering is stopped. Track indices must be distinct and valid. One serialized UI producer sends commands. One file worker drains capture and feeds playback. Each PCM frame is finite float stereo pairs in configured track order (six channels for the legacy constructor, up to eight for the track-list constructor). The endpoint and engine retain independent shared ownership; workers must join before freeing their endpoint. No recorder path allocates, waits, locks or performs I/O during render.
+Attach `gooey_engine_track_tape_new` once while rendering is stopped. Track indices must be distinct and valid. One serialized UI producer sends commands. One file worker drains capture and feeds playback. Each PCM frame is finite float stereo pairs in configured track order (six channels for the legacy constructor, up to sixteen for the track-list constructor). The endpoint and engine retain independent shared ownership; workers must join before freeing their endpoint. No recorder path allocates, waits, locks or performs I/O during render.
 
 `gooey_track_tape_command` returns a generation, or zero on invalid input/full queue. Commands are 0 return to live, 1 arm at the specified absolute transport beat, 2 stop, 3 play the supplied frame count from the beginning, 4 arm at the next four-beat boundary computed by render. Arm starts only while transport is running. Use command 4 on a running transport, or command 1 at beat four after reset for count-in. A late absolute arm moves to the following bar. Read applied generation first, then state: the acquire acknowledgement makes that command’s earlier state publication visible. Reading state first can pair an old stopped/ended state with a new arm/play acknowledgement.
 
@@ -32,7 +32,7 @@ The worker writes a single interleaved stream to preserve lane alignment. It mus
 | 17/18/19/20 | LFO enable/timing/amount/offset | a LFO; b timing or x value |
 | 21 | Replace one LFO route | a LFO, b channel, c parameter, x depth |
 | 22/23 | BPM/swing | x value |
-| 24/25 | Reset/start; stop transport | none |
+| 24/25 | Start transport from a beat; stop transport | x start beat, rounded to a sixteenth; 0 for the beginning |
 | 26 | Sequencer trigger enable | x boolean |
 | 27 | Bass note step | a instrument, b step, c MIDI note or 128 for rest |
 | 29 | Monitor metronome | x boolean |
@@ -52,7 +52,7 @@ The eleven C integration tests additionally cover ten-minute bounded capture, ex
 
 ## Configurable lanes
 
-Use `gooey_engine_track_tape_new_with_tracks(engine, tracks, count)` before rendering with one to four distinct valid bus IDs. Query `gooey_track_tape_get_channel_count` for drain/feed strides; it returns twice the configured track count, or zero for null. The original three-track constructor and its six-channel wire layout remain unchanged. Ring capacity is measured in complete frames for every layout.
+Use `gooey_engine_track_tape_new_with_tracks(engine, tracks, count)` before rendering with one to eight distinct valid bus IDs. Query `gooey_track_tape_get_channel_count` for drain/feed strides; it returns twice the configured track count, or zero for null. The original three-track constructor and its six-channel wire layout remain unchanged. Ring capacity is measured in complete frames for every layout.
 
 ## AI clip lifecycle
 

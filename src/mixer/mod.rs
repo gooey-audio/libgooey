@@ -254,20 +254,30 @@ impl Mixer {
     /// Sum all channels into one stereo frame, honoring mute/solo: if any channel
     /// is soloed, only soloed channels sound; otherwise all un-muted channels do.
     pub fn tick(&mut self, engine_sample_rate: f32) -> StereoFrame {
+        let mut out = StereoFrame::default();
+        for frame in self.tick_channels(engine_sample_rate) {
+            out += frame;
+        }
+        out
+    }
+
+    /// Advance one sample and return each loop channel's own frame, so a host
+    /// can route channels to different mixer tracks.
+    pub fn tick_channels(&mut self, engine_sample_rate: f32) -> [StereoFrame; LOOP_CHANNEL_COUNT] {
         // Apply any control-thread commands first, so this sample already
         // reflects them and all mixer mutation stays on the audio thread.
         self.apply_pending();
         self.clip_grid.before_tick(&mut self.channels);
         let any_solo = self.channels.iter().any(LoopChannel::is_soloed);
-        let mut out = StereoFrame::default();
-        for channel in &mut self.channels {
+        let mut out = [StereoFrame::default(); LOOP_CHANNEL_COUNT];
+        for (channel, frame) in self.channels.iter_mut().zip(&mut out) {
             let audible = if any_solo {
                 channel.is_soloed()
             } else {
                 !channel.is_muted()
             };
             channel.set_active(audible);
-            out += channel.tick(engine_sample_rate);
+            *frame = channel.tick(engine_sample_rate);
         }
         self.clip_grid.after_tick();
         out

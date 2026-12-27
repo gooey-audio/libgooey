@@ -518,6 +518,8 @@ pub struct PolySynth {
     mod_routes: [PolyModRoute; POLY_MOD_ROUTE_COUNT],
     voices: Vec<Voice>,
     trigger_counter: u64,
+    /// Take over a fading voice before one that is still held.
+    steals_released_first: bool,
     pending_note: Option<u8>,
     current_time: f64,
 }
@@ -539,6 +541,7 @@ impl PolySynth {
             mod_routes: config.mod_routes,
             voices: (0..NUM_VOICES).map(|_| Voice::new(sample_rate)).collect(),
             trigger_counter: 0,
+            steals_released_first: false,
             pending_note: None,
             current_time: 0.0,
         }
@@ -770,9 +773,56 @@ impl PolySynth {
         }
     }
 
+    /// Start a note and return a token naming that strike, so its owner can end
+    /// it without touching another strike of the same pitch.
+    pub(crate) fn strike(&mut self, note: u8, velocity: f32, time: f64) -> u64 {
+        let token = self.trigger_counter;
+        self.trigger_note_at(note, velocity, time, false);
+        token
+    }
+
+    /// Release one strike. A no-op once its voice has been taken over.
+    pub(crate) fn release_strike(&mut self, token: u64) {
+        let time = self.current_time;
+        for voice in &mut self.voices {
+            if voice.active
+                && voice.trigger_order == token
+                && voice.amp_envelope.release_time_start.is_none()
+            {
+                voice.amp_envelope.release(time);
+                voice.pitch_envelope.release(time);
+                voice.filter_envelope.release(time);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_holding(&self, token: u64) -> bool {
+        self.voices.iter().any(|voice| {
+            voice.active
+                && voice.trigger_order == token
+                && voice.amp_envelope.release_time_start.is_none()
+        })
+    }
+
+    pub(crate) fn set_steals_released_first(&mut self, enabled: bool) {
+        self.steals_released_first = enabled;
+    }
+
     fn allocate_voice(&self) -> usize {
         if let Some(index) = self.voices.iter().position(|voice| !voice.active) {
             return index;
+        }
+        if self.steals_released_first {
+            let fading = self
+                .voices
+                .iter()
+                .enumerate()
+                .filter(|(_, voice)| voice.amp_envelope.release_time_start.is_some())
+                .min_by_key(|(_, voice)| voice.trigger_order);
+            if let Some((index, _)) = fading {
+                return index;
+            }
         }
         self.voices
             .iter()

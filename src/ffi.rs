@@ -31,14 +31,14 @@ use crate::instruments::poly_synth_control::{PolySynthControl, PolySynthPending}
 use crate::instruments::sampler_control::{SamplerCommand, SamplerControl};
 use crate::instruments::{
     BassConfig, BassSynth, FilterSlope, Granulator, HiHat2, HiHat2Config, KickConfig, KickDrum,
-    MelodyNotePool, MelodyVoice, NoiseColor, PercussionEngine, PercussionEngineKind,
-    PercussionPreset, PolyModRoute, PolyModSource, PolySynth, PolySynthConfig, SampleBuffer,
-    SamplerBuffer, SamplerRack, SnareConfig, SnareDrum, Tom2, Tom2Config, TwinCorePercBodyMode,
-    TwinCorePercConfig, TwinCorePercNoiseMode, TwinCorePercVoice,
+    MelodyNotePool, MelodyVoice, NoiseColor, NoteLoop, NoteLoopEvent, NoteSynth, PercussionEngine,
+    PercussionEngineKind, PercussionPreset, PolyModRoute, PolyModSource, PolySynth,
+    PolySynthConfig, SampleBuffer, SamplerBuffer, SamplerRack, SnareConfig, SnareDrum, Tom2,
+    Tom2Config, TwinCorePercBodyMode, TwinCorePercConfig, TwinCorePercNoiseMode, TwinCorePercVoice,
 };
 use crate::live_control::{
-    DrumCell, EngineLifecycle, LiveCommand, LiveControlShared, DRUM_LANE_COUNT, DRUM_STEP_COUNT,
-    LIVE_QUEUE_CAPACITY,
+    DrumCell, EngineLifecycle, LiveCommand, LiveControlShared, SynthGesture, DRUM_LANE_COUNT,
+    DRUM_STEP_COUNT, LIVE_QUEUE_CAPACITY,
 };
 use crate::metronome::{Metronome, MetronomeDivision, DEFAULT_METRONOME_LEVEL};
 use crate::mixer::graph::SOURCE_CAPACITY;
@@ -1158,6 +1158,9 @@ pub struct GooeyEngine {
     // Independent monophonic-control synth for chord-aware live melody.
     melody: MelodyVoice,
 
+    // Host-registered melodic parts, each with its own transport-locked loop.
+    note_synths: [Option<NoteSynth>; NOTE_SYNTH_MAX as usize],
+
     // Mono granular instrument (sample buffer loaded by the host)
     granulator: Granulator,
 
@@ -1500,6 +1503,7 @@ impl GooeyEngine {
             poly_control,
             poly_pending: PolySynthPending::default(),
             melody: MelodyVoice::new(sample_rate),
+            note_synths: std::array::from_fn(|_| None),
             // Granulator with a silent placeholder buffer until the host loads samples.
             // The placeholder uses a hardcoded sample rate so this constructor cannot
             // fail on a non-finite or non-positive `sample_rate` argument — `gooey_engine_new`
@@ -1746,14 +1750,22 @@ impl GooeyEngine {
                         23 => gooey_engine_set_swing(e, x),
                         24 => {
                             self.pending_arm_host_time = None;
+                            // Step sequencers can only start on a sixteenth.
+                            let beat = (f64::from(x.max(0.)) * 4.).round() / 4.;
                             for seq in self.sequencers_iter_mut() {
                                 seq.reset();
+                                if beat > 0. {
+                                    seq.set_beat_position(beat);
+                                }
                                 seq.start();
                             }
                             for rack in self.samplers.iter_mut().flatten() {
                                 rack.transport_reset();
                             }
                             self.mixer.transport_reset();
+                            if beat > 0. {
+                                self.mixer.transport_seek(beat);
+                            }
                             self.mixer.transport_start();
                         }
                         25 => {
@@ -1789,6 +1801,40 @@ impl GooeyEngine {
                         _ => {}
                     }
                 },
+                LiveCommand::SynthLoop { synth, pattern, .. } => {
+                    let old = match self.note_synths.get_mut(synth).and_then(Option::as_mut) {
+                        Some(synth) => synth.swap_loop(pattern),
+                        None => pattern,
+                    };
+                    shared.retire_note_loop(old);
+                }
+                LiveCommand::SynthNote { synth, gesture, .. } => {
+                    let time = self.current_time;
+                    if let Some(synth) = self.note_synths.get_mut(synth).and_then(Option::as_mut) {
+                        match gesture {
+                            SynthGesture::On { note, velocity } => {
+                                synth.note_on(note, velocity, time)
+                            }
+                            SynthGesture::Off { note } => synth.note_off(note),
+                            SynthGesture::ReleaseAll => synth.release_all(),
+                        }
+                    }
+                }
+                LiveCommand::SynthConfig { synth, config, .. } => {
+                    if let Some(synth) = self.note_synths.get_mut(synth).and_then(Option::as_mut) {
+                        synth.set_config(config);
+                    }
+                }
+                LiveCommand::SynthParam {
+                    synth,
+                    param,
+                    value,
+                    ..
+                } => {
+                    if let Some(synth) = self.note_synths.get_mut(synth).and_then(Option::as_mut) {
+                        let _ = synth.set_param(param, value);
+                    }
+                }
                 LiveCommand::ReplaceVoice {
                     channel,
                     mut prepared,
@@ -2248,7 +2294,7 @@ impl GooeyEngine {
                         .map_or(StereoFrame::default(), SamplerRack::tick)
                 });
             // Loop mixer is already stereo, with its own per-channel effects.
-            let loop_frame = self.mixer.tick(self.sample_rate);
+            let loop_channels = self.mixer.tick_channels(self.sample_rate);
 
             // Scatter each source into its routed track, then apply per-track
             // strip (gain × mute/solo, balance) + effect rack and sum to master.
@@ -2258,7 +2304,28 @@ impl GooeyEngine {
             self.graph.scatter(SOURCE_POLYSYNTH, poly_frame);
             self.graph.scatter(SOURCE_MELODY, melody_frame);
             self.graph.scatter(SOURCE_GRANULATOR, gran_frame);
+            let mut loop_frame = StereoFrame::default();
+            for (channel, frame) in loop_channels.into_iter().enumerate() {
+                let source = SOURCE_LOOP_CHANNEL_BASE + channel as u32;
+                if self.graph.source_is_active_for_control(source) {
+                    self.graph.scatter(source, frame);
+                } else {
+                    loop_frame += frame;
+                }
+            }
             self.graph.scatter(SOURCE_LOOPMIXER, loop_frame);
+            for (index, synth) in self.note_synths.iter_mut().enumerate() {
+                if let Some(synth) = synth {
+                    let frame = synth.tick_frame(
+                        time,
+                        transport_running,
+                        transport_beat,
+                        transport_generation,
+                    );
+                    self.graph
+                        .scatter(SOURCE_NOTE_SYNTH_BASE + index as u32, frame);
+                }
+            }
             for (rack, frame) in sampler_frames.into_iter().enumerate() {
                 self.graph.scatter(SOURCE_SAMPLER_BASE + rack as u32, frame);
             }
@@ -3398,6 +3465,16 @@ pub const SOURCE_PIANO_BASE: u32 = crate::mixer::graph::SOURCE_PIANO_BASE;
 pub const SOURCE_MELODY: u32 = crate::mixer::graph::SOURCE_MELODY;
 /// Number of routable mixer graph sources.
 pub const SOURCE_COUNT: u32 = crate::mixer::graph::SOURCE_COUNT as u32;
+/// First note-loop synth source. Synth `n` uses `SOURCE_NOTE_SYNTH_BASE + n`.
+pub const SOURCE_NOTE_SYNTH_BASE: u32 = crate::mixer::graph::SOURCE_NOTE_SYNTH_BASE;
+/// Maximum number of note-loop synths per engine.
+pub const NOTE_SYNTH_MAX: u32 = crate::mixer::graph::NOTE_SYNTH_SOURCE_COUNT as u32;
+/// Largest note loop accepted by `gooey_live_control_synth_replace_loop`.
+pub const GOOEY_NOTE_LOOP_MAX_EVENTS: u32 =
+    crate::instruments::note_synth::NOTE_LOOP_MAX_EVENTS as u32;
+/// First individually routed loop channel (clip column). Channel `n` uses
+/// `SOURCE_LOOP_CHANNEL_BASE + n` once registered.
+pub const SOURCE_LOOP_CHANNEL_BASE: u32 = crate::mixer::graph::SOURCE_LOOP_CHANNEL_BASE;
 
 /// Maximum multi-sample instruments a host may register.
 pub const PIANO_INSTRUMENT_MAX: u32 = MULTISAMPLE_INSTRUMENT_COUNT as u32;
@@ -10895,6 +10972,11 @@ pub unsafe extern "C" fn gooey_engine_mixer_reset_default_layout(engine: *mut Go
                     .register_source(SOURCE_PIANO_BASE + index as u32);
             }
         }
+        for index in 0..NOTE_SYNTH_MAX {
+            if engine.note_synths[index as usize].is_some() {
+                let _ = engine.graph.register_source(SOURCE_NOTE_SYNTH_BASE + index);
+            }
+        }
     }
 }
 
@@ -15087,7 +15169,7 @@ pub unsafe extern "C" fn gooey_engine_track_tape_new(
     let tracks = [a, b, c];
     gooey_engine_track_tape_new_with_tracks(engine, tracks.as_ptr(), 3)
 }
-/// Attach one to four distinct pre-strip stereo buses, in interleaved lane order.
+/// Attach one to eight distinct pre-strip stereo buses, in interleaved lane order.
 /// Configure before rendering. The legacy constructor retains its six-channel layout.
 /// # Safety
 /// Valid stopped engine; tracks references track_count readable u32 values.
@@ -15100,7 +15182,10 @@ pub unsafe extern "C" fn gooey_engine_track_tape_new_with_tracks(
     let Some(e) = engine.as_mut() else {
         return std::ptr::null_mut();
     };
-    if tracks.is_null() || !(1..=4).contains(&track_count) || e.track_tape.is_some() {
+    if tracks.is_null()
+        || !(1..=crate::track_tape::MAX_LANES as u32).contains(&track_count)
+        || e.track_tape.is_some()
+    {
         return std::ptr::null_mut();
     }
     let tracks = slice::from_raw_parts(tracks, track_count as usize);
@@ -15111,7 +15196,7 @@ pub unsafe extern "C" fn gooey_engine_track_tape_new_with_tracks(
     {
         return std::ptr::null_mut();
     }
-    let mut layout = [0; 4];
+    let mut layout = [0; crate::track_tape::MAX_LANES];
     for (i, t) in tracks.iter().enumerate() {
         layout[i] = *t as usize;
     }
@@ -15393,4 +15478,314 @@ pub unsafe extern "C" fn gooey_engine_track_tape_flush_stopped(engine: *mut Gooe
             t.begin_buffer(beat);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Note-loop synths: several melodic parts beside the chord synth
+// ---------------------------------------------------------------------------
+
+/// One note in a synth loop, in 96 ticks per quarter note.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GooeyNoteLoopEvent {
+    pub start_tick: u32,
+    pub duration_ticks: u32,
+    pub note: u32,
+    pub velocity: f32,
+}
+
+/// Register a note-loop synth and return its id, or -1 when all are in use.
+/// Route `SOURCE_NOTE_SYNTH_BASE + id` to a mixer track afterwards. Configure
+/// before rendering and before attaching live control.
+/// # Safety
+/// `engine` must be null or a valid engine that is not rendering.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_note_synth_register(engine: *mut GooeyEngine) -> i32 {
+    let Some(engine) = engine.as_mut() else {
+        return -1;
+    };
+    let Some(index) = engine.note_synths.iter().position(Option::is_none) else {
+        return -1;
+    };
+    if engine.live_control.is_some()
+        || !engine
+            .graph
+            .register_source(SOURCE_NOTE_SYNTH_BASE + index as u32)
+    {
+        return -1;
+    }
+    engine.note_synths[index] = Some(NoteSynth::new(engine.sample_rate));
+    index as i32
+}
+
+/// Give one loop channel (clip column) its own source and route it to `track`.
+/// The channel then leaves the shared `SOURCE_LOOPMIXER` sum. Configure before
+/// rendering and before attaching live control.
+/// # Safety
+/// `engine` must be null or a valid engine that is not rendering.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_mixer_route_loop_channel(
+    engine: *mut GooeyEngine,
+    channel: u32,
+    track: u32,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    if channel >= LOOP_CHANNEL_COUNT
+        || track as usize >= engine.graph.track_count()
+        || engine.live_control.is_some()
+    {
+        return false;
+    }
+    let source = SOURCE_LOOP_CHANNEL_BASE + channel;
+    engine.graph.register_source(source) && engine.graph.route(source, track as usize)
+}
+
+/// Mixer source of a registered note synth, or `u32::MAX`.
+/// # Safety
+/// `engine` must be null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_note_synth_get_source_id(
+    engine: *const GooeyEngine,
+    synth: u32,
+) -> u32 {
+    engine
+        .as_ref()
+        .and_then(|engine| engine.note_synths.get(synth as usize))
+        .and_then(Option::as_ref)
+        .map_or(u32::MAX, |_| SOURCE_NOTE_SYNTH_BASE + synth)
+}
+
+/// Mixer source of an individually routed loop channel, or `u32::MAX` while the
+/// channel still belongs to `SOURCE_LOOPMIXER`.
+/// # Safety
+/// `engine` must be null or valid.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_engine_loop_channel_get_source_id(
+    engine: *const GooeyEngine,
+    channel: u32,
+) -> u32 {
+    let source = SOURCE_LOOP_CHANNEL_BASE.saturating_add(channel);
+    engine
+        .as_ref()
+        .filter(|engine| {
+            channel < LOOP_CHANNEL_COUNT && engine.graph.source_is_active_for_control(source)
+        })
+        .map_or(u32::MAX, |_| source)
+}
+
+fn valid_note_synth(control: &GooeyLiveControl, synth: u32) -> bool {
+    synth < NOTE_SYNTH_MAX && control.active_sources[(SOURCE_NOTE_SYNTH_BASE + synth) as usize]
+}
+
+/// Replace a synth's loop at the next render boundary. Notes may overlap and
+/// ring past the loop end; an empty loop is silence. Sounding notes finish at
+/// their own end. Returns the command generation, or zero when rejected.
+/// # Safety
+/// Valid endpoint, one serialized control producer; `events` must reference
+/// `event_count` readable events, or may be null when the count is zero.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_replace_loop(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    events: *const GooeyNoteLoopEvent,
+    event_count: u32,
+    length_ticks: u32,
+) -> u64 {
+    let Some(control) = control.as_mut() else {
+        return 0;
+    };
+    control.shared.reap_retired();
+    if !valid_note_synth(control, synth)
+        || event_count > GOOEY_NOTE_LOOP_MAX_EVENTS
+        || (event_count > 0 && events.is_null())
+    {
+        return 0;
+    }
+    let source = if event_count == 0 {
+        &[][..]
+    } else {
+        slice::from_raw_parts(events, event_count as usize)
+    };
+    if source.iter().any(|event| event.note > 127) {
+        return 0;
+    }
+    let events = source
+        .iter()
+        .map(|event| NoteLoopEvent {
+            start_tick: event.start_tick,
+            duration_ticks: event.duration_ticks,
+            note: event.note as u8,
+            velocity: event.velocity,
+        })
+        .collect();
+    let Some(pattern) = NoteLoop::new(events, length_ticks) else {
+        return 0;
+    };
+    let Some(generation) = live_generation(control) else {
+        return 0;
+    };
+    if !control.shared.reserve_note_loop() {
+        return 0;
+    }
+    match control.shared.submit(LiveCommand::SynthLoop {
+        generation,
+        synth: synth as usize,
+        pattern: Box::new(pattern),
+    }) {
+        Ok(()) => generation,
+        Err(command) => {
+            drop(command);
+            control.shared.release_note_loop_credit();
+            0
+        }
+    }
+}
+
+unsafe fn submit_synth_gesture(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    gesture: SynthGesture,
+) -> u64 {
+    let Some(control) = control.as_mut() else {
+        return 0;
+    };
+    control.shared.reap_retired();
+    if !valid_note_synth(control, synth) {
+        return 0;
+    }
+    let Some(generation) = live_generation(control) else {
+        return 0;
+    };
+    control
+        .shared
+        .submit(LiveCommand::SynthNote {
+            generation,
+            synth: synth as usize,
+            gesture,
+        })
+        .map_or(0, |_| generation)
+}
+
+/// Play a live note on a synth, with or without the transport running.
+/// # Safety
+/// Valid endpoint, one serialized control producer.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_note_on(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    note: u32,
+    velocity: f32,
+) -> u64 {
+    if note > 127 || !velocity.is_finite() {
+        return 0;
+    }
+    let gesture = SynthGesture::On {
+        note: note as u8,
+        velocity: velocity.clamp(0.0, 1.0),
+    };
+    submit_synth_gesture(control, synth, gesture)
+}
+
+/// Release a live note.
+/// # Safety
+/// Valid endpoint, one serialized control producer.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_note_off(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    note: u32,
+) -> u64 {
+    if note > 127 {
+        return 0;
+    }
+    submit_synth_gesture(control, synth, SynthGesture::Off { note: note as u8 })
+}
+
+/// Release every note a synth is holding, live or from its loop.
+/// # Safety
+/// Valid endpoint, one serialized control producer.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_release_all(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+) -> u64 {
+    submit_synth_gesture(control, synth, SynthGesture::ReleaseAll)
+}
+
+/// Load a factory `POLY_PRESET_*` with parameter overrides as one change.
+/// # Safety
+/// Valid endpoint, one serialized control producer; `values` must reference
+/// `value_count` readable values, or may be null when the count is zero.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_set_sound(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    preset: u32,
+    values: *const GooeyPolyParamValue,
+    value_count: u32,
+) -> u64 {
+    let Some(control) = control.as_mut() else {
+        return 0;
+    };
+    control.shared.reap_retired();
+    if !valid_note_synth(control, synth)
+        || value_count > POLY_PARAM_COUNT
+        || (value_count > 0 && values.is_null())
+    {
+        return 0;
+    }
+    let Some(mut config) = factory_poly_preset_config(preset) else {
+        return 0;
+    };
+    if value_count > 0 {
+        for value in slice::from_raw_parts(values, value_count as usize) {
+            if !value.value.is_finite() || !config.set_param(value.param, value.value) {
+                return 0;
+            }
+        }
+    }
+    let Some(generation) = live_generation(control) else {
+        return 0;
+    };
+    control
+        .shared
+        .submit(LiveCommand::SynthConfig {
+            generation,
+            synth: synth as usize,
+            config,
+        })
+        .map_or(0, |_| generation)
+}
+
+/// Set one normalized `POLY_PARAM_*` on a synth.
+/// # Safety
+/// Valid endpoint, one serialized control producer.
+#[no_mangle]
+pub unsafe extern "C" fn gooey_live_control_synth_set_param(
+    control: *mut GooeyLiveControl,
+    synth: u32,
+    param: u32,
+    value: f32,
+) -> u64 {
+    let Some(control) = control.as_mut() else {
+        return 0;
+    };
+    control.shared.reap_retired();
+    if !valid_note_synth(control, synth) || param >= POLY_PARAM_COUNT || !value.is_finite() {
+        return 0;
+    }
+    let Some(generation) = live_generation(control) else {
+        return 0;
+    };
+    control
+        .shared
+        .submit(LiveCommand::SynthParam {
+            generation,
+            synth: synth as usize,
+            param,
+            value: value.clamp(0.0, 1.0),
+        })
+        .map_or(0, |_| generation)
 }
